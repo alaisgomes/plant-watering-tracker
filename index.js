@@ -1,13 +1,44 @@
 const express = require("express");
 const { v4: uuidv4 } = require("uuid");
+const db = require("./db");
 
 const app = express();
 const PORT = 3000;
 
 app.use(express.json());
 
-// In-memory storage
-const plants = [];
+// Prepared statements
+const insertPlant = db.prepare(`
+  INSERT INTO plants (id, name, species, watering_frequency_days, last_watered_at, created_at)
+  VALUES (?, ?, ?, ?, ?, ?)
+`);
+const selectAllPlants = db.prepare("SELECT * FROM plants");
+const selectPlantById = db.prepare("SELECT * FROM plants WHERE id = ?");
+const deletePlantById = db.prepare("DELETE FROM plants WHERE id = ?");
+const waterPlant = db.prepare("UPDATE plants SET last_watered_at = ? WHERE id = ?");
+
+function formatPlant(row) {
+  return {
+    id: row.id,
+    name: row.name,
+    species: row.species,
+    wateringFrequencyDays: row.watering_frequency_days,
+    lastWateredAt: row.last_watered_at,
+    createdAt: row.created_at,
+  };
+}
+
+function addWateringStatus(plant) {
+  const daysSinceWatered = plant.lastWateredAt
+    ? Math.floor((Date.now() - new Date(plant.lastWateredAt)) / (1000 * 60 * 60 * 24))
+    : null;
+
+  return {
+    ...plant,
+    daysSinceWatered,
+    needsWatering: daysSinceWatered === null || daysSinceWatered >= plant.wateringFrequencyDays,
+  };
+}
 
 // CREATE - Add a new plant
 app.post("/plants", (req, res) => {
@@ -26,83 +57,75 @@ app.post("/plants", (req, res) => {
     createdAt: new Date().toISOString(),
   };
 
-  plants.push(plant);
+  insertPlant.run(plant.id, plant.name, plant.species, plant.wateringFrequencyDays, plant.lastWateredAt, plant.createdAt);
   res.status(201).json(plant);
 });
 
 // READ - Get all plants
 app.get("/plants", (req, res) => {
-  const plantsWithStatus = plants.map((plant) => ({
-    ...plant,
-    daysSinceWatered: plant.lastWateredAt
-      ? Math.floor((Date.now() - new Date(plant.lastWateredAt)) / (1000 * 60 * 60 * 24))
-      : null,
-    needsWatering: plant.lastWateredAt
-      ? Math.floor((Date.now() - new Date(plant.lastWateredAt)) / (1000 * 60 * 60 * 24)) >= plant.wateringFrequencyDays
-      : true,
-  }));
-
-  res.json(plantsWithStatus);
+  const rows = selectAllPlants.all();
+  const plants = rows.map((row) => addWateringStatus(formatPlant(row)));
+  res.json(plants);
 });
 
 // READ - Get a single plant by ID
 app.get("/plants/:id", (req, res) => {
-  const plant = plants.find((p) => p.id === req.params.id);
+  const row = selectPlantById.get(req.params.id);
 
-  if (!plant) {
+  if (!row) {
     return res.status(404).json({ error: "Plant not found" });
   }
 
-  const daysSinceWatered = plant.lastWateredAt
-    ? Math.floor((Date.now() - new Date(plant.lastWateredAt)) / (1000 * 60 * 60 * 24))
-    : null;
-
-  res.json({
-    ...plant,
-    daysSinceWatered,
-    needsWatering: daysSinceWatered === null || daysSinceWatered >= plant.wateringFrequencyDays,
-  });
+  res.json(addWateringStatus(formatPlant(row)));
 });
 
 // UPDATE - Update a plant's details
 app.put("/plants/:id", (req, res) => {
-  const index = plants.findIndex((p) => p.id === req.params.id);
+  const row = selectPlantById.get(req.params.id);
 
-  if (index === -1) {
+  if (!row) {
     return res.status(404).json({ error: "Plant not found" });
   }
 
   const { name, species, wateringFrequencyDays } = req.body;
 
-  if (name) plants[index].name = name;
-  if (species) plants[index].species = species;
-  if (wateringFrequencyDays) plants[index].wateringFrequencyDays = wateringFrequencyDays;
+  const updatedName = name || row.name;
+  const updatedSpecies = species || row.species;
+  const updatedFrequency = wateringFrequencyDays || row.watering_frequency_days;
 
-  res.json(plants[index]);
+  db.prepare("UPDATE plants SET name = ?, species = ?, watering_frequency_days = ? WHERE id = ?")
+    .run(updatedName, updatedSpecies, updatedFrequency, req.params.id);
+
+  const updated = selectPlantById.get(req.params.id);
+  res.json(formatPlant(updated));
 });
 
 // Water a plant
 app.post("/plants/:id/water", (req, res) => {
-  const plant = plants.find((p) => p.id === req.params.id);
+  const row = selectPlantById.get(req.params.id);
 
-  if (!plant) {
+  if (!row) {
     return res.status(404).json({ error: "Plant not found" });
   }
 
-  plant.lastWateredAt = new Date().toISOString();
+  const now = new Date().toISOString();
+  waterPlant.run(now, req.params.id);
+
+  const plant = formatPlant({ ...row, last_watered_at: now });
   res.json({ message: `${plant.name} has been watered!`, plant });
 });
 
 // DELETE - Remove a plant
 app.delete("/plants/:id", (req, res) => {
-  const index = plants.findIndex((p) => p.id === req.params.id);
+  const row = selectPlantById.get(req.params.id);
 
-  if (index === -1) {
+  if (!row) {
     return res.status(404).json({ error: "Plant not found" });
   }
 
-  const removed = plants.splice(index, 1)[0];
-  res.json({ message: `${removed.name} removed`, plant: removed });
+  deletePlantById.run(req.params.id);
+  const plant = formatPlant(row);
+  res.json({ message: `${plant.name} removed`, plant });
 });
 
 app.listen(PORT, () => {
