@@ -12,7 +12,6 @@ const insertPlant = db.prepare(`
   INSERT INTO plants (id, name, species, watering_frequency_days, last_watered_at, created_at)
   VALUES (?, ?, ?, ?, ?, ?)
 `);
-const selectAllPlants = db.prepare("SELECT * FROM plants");
 const selectPlantById = db.prepare("SELECT * FROM plants WHERE id = ?");
 const deletePlantById = db.prepare("DELETE FROM plants WHERE id = ?");
 const waterPlant = db.prepare("UPDATE plants SET last_watered_at = ? WHERE id = ?");
@@ -70,10 +69,44 @@ app.post("/plants", (req, res) => {
   res.status(201).json(plant);
 });
 
-// READ - Get all plants
+const SORT_COLUMNS = {
+  name: "name",
+  createdAt: "created_at",
+  lastWateredAt: "last_watered_at",
+  wateringFrequencyDays: "watering_frequency_days",
+};
+
+// READ - Get all plants (supports ?species=, ?needsWatering=, ?sortBy=, ?order=)
 app.get("/plants", (req, res) => {
-  const rows = selectAllPlants.all();
-  const plants = rows.map((row) => addWateringStatus(formatPlant(row)));
+  const { species, needsWatering, sortBy, order } = req.query;
+
+  let sql = "SELECT * FROM plants";
+  const params = [];
+
+  if (species) {
+    sql += " WHERE species LIKE ?";
+    params.push(`%${species}%`);
+  }
+
+  if (sortBy) {
+    const column = SORT_COLUMNS[sortBy];
+    if (!column) {
+      return res.status(400).json({
+        error: `Invalid sortBy. Allowed: ${Object.keys(SORT_COLUMNS).join(", ")}`,
+      });
+    }
+    const direction = order && order.toLowerCase() === "desc" ? "DESC" : "ASC";
+    sql += ` ORDER BY ${column} ${direction}`;
+  }
+
+  const rows = db.prepare(sql).all(...params);
+  let plants = rows.map((row) => addWateringStatus(formatPlant(row)));
+
+  if (needsWatering !== undefined) {
+    const want = needsWatering === "true";
+    plants = plants.filter((p) => p.needsWatering === want);
+  }
+
   res.json(plants);
 });
 
