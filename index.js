@@ -16,6 +16,15 @@ const selectAllPlants = db.prepare("SELECT * FROM plants");
 const selectPlantById = db.prepare("SELECT * FROM plants WHERE id = ?");
 const deletePlantById = db.prepare("DELETE FROM plants WHERE id = ?");
 const waterPlant = db.prepare("UPDATE plants SET last_watered_at = ? WHERE id = ?");
+const insertWatering = db.prepare("INSERT INTO waterings (id, plant_id, watered_at) VALUES (?, ?, ?)");
+const selectWateringsByPlant = db.prepare(
+  "SELECT id, watered_at FROM waterings WHERE plant_id = ? ORDER BY watered_at DESC"
+);
+
+const recordWatering = db.transaction((plantId, wateredAt) => {
+  waterPlant.run(wateredAt, plantId);
+  insertWatering.run(uuidv4(), plantId, wateredAt);
+});
 
 function formatPlant(row) {
   return {
@@ -109,10 +118,26 @@ app.post("/plants/:id/water", (req, res) => {
   }
 
   const now = new Date().toISOString();
-  waterPlant.run(now, req.params.id);
+  recordWatering(req.params.id, now);
 
   const plant = formatPlant({ ...row, last_watered_at: now });
   res.json({ message: `${plant.name} has been watered!`, plant });
+});
+
+// READ - Get a plant's watering history
+app.get("/plants/:id/history", (req, res) => {
+  const row = selectPlantById.get(req.params.id);
+
+  if (!row) {
+    return res.status(404).json({ error: "Plant not found" });
+  }
+
+  const history = selectWateringsByPlant.all(req.params.id).map((w) => ({
+    id: w.id,
+    wateredAt: w.watered_at,
+  }));
+
+  res.json({ plantId: req.params.id, count: history.length, history });
 });
 
 // DELETE - Remove a plant

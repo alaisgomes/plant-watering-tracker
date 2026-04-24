@@ -13,7 +13,16 @@ db.exec(`
     watering_frequency_days INTEGER NOT NULL,
     last_watered_at TEXT,
     created_at TEXT NOT NULL
-  )
+  );
+
+  CREATE TABLE IF NOT EXISTS waterings (
+    id TEXT PRIMARY KEY,
+    plant_id TEXT NOT NULL,
+    watered_at TEXT NOT NULL,
+    FOREIGN KEY (plant_id) REFERENCES plants(id) ON DELETE CASCADE
+  );
+
+  CREATE INDEX IF NOT EXISTS idx_waterings_plant_id ON waterings(plant_id);
 `);
 
 module.exports = db;
