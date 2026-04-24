@@ -25,6 +25,13 @@ const recordWatering = db.transaction((plantId, wateredAt) => {
   insertWatering.run(uuidv4(), plantId, wateredAt);
 });
 
+const recordManyWaterings = db.transaction((plantIds, wateredAt) => {
+  for (const id of plantIds) {
+    waterPlant.run(wateredAt, id);
+    insertWatering.run(uuidv4(), id, wateredAt);
+  }
+});
+
 function formatPlant(row) {
   return {
     id: row.id,
@@ -140,6 +147,24 @@ app.put("/plants/:id", (req, res) => {
 
   const updated = selectPlantById.get(req.params.id);
   res.json(formatPlant(updated));
+});
+
+// Water every plant that is currently due
+app.post("/plants/water-all", (req, res) => {
+  const rows = db.prepare("SELECT * FROM plants").all();
+  const plants = rows.map((row) => addWateringStatus(formatPlant(row)));
+  const due = plants.filter((p) => p.needsWatering);
+
+  const now = new Date().toISOString();
+  if (due.length > 0) {
+    recordManyWaterings(due.map((p) => p.id), now);
+  }
+
+  res.json({
+    watered: due.length,
+    wateredAt: due.length > 0 ? now : null,
+    plants: due.map((p) => ({ id: p.id, name: p.name })),
+  });
 });
 
 // Water a plant
