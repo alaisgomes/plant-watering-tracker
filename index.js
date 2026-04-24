@@ -186,6 +186,34 @@ app.delete("/plants/:id", (req, res) => {
   res.json({ message: `${plant.name} removed`, plant });
 });
 
+// READ - Aggregate stats across all plants
+app.get("/stats", (req, res) => {
+  const rows = db.prepare("SELECT * FROM plants").all();
+  const plants = rows.map((row) => addWateringStatus(formatPlant(row)));
+
+  const totalWaterings = db.prepare("SELECT COUNT(*) AS n FROM waterings").get().n;
+
+  const topRow = db
+    .prepare(`
+      SELECT p.id, p.name, COUNT(w.id) AS watering_count
+      FROM plants p
+      JOIN waterings w ON w.plant_id = p.id
+      GROUP BY p.id
+      ORDER BY watering_count DESC, p.name ASC
+      LIMIT 1
+    `)
+    .get();
+
+  res.json({
+    totalPlants: plants.length,
+    plantsNeedingWater: plants.filter((p) => p.needsWatering).length,
+    totalWaterings,
+    mostWateredPlant: topRow
+      ? { id: topRow.id, name: topRow.name, wateringCount: topRow.watering_count }
+      : null,
+  });
+});
+
 app.listen(PORT, () => {
   console.log(`Plant Watering Tracker running at http://localhost:${PORT}`);
 });
