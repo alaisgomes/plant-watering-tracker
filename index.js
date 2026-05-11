@@ -117,6 +117,30 @@ app.get("/plants", (req, res) => {
   res.json(plants);
 });
 
+// READ - Plants due to be watered within the next N days (default 3)
+app.get("/plants/upcoming", (req, res) => {
+  const days = req.query.days !== undefined ? Number(req.query.days) : 3;
+
+  if (!Number.isFinite(days) || days < 0) {
+    return res.status(400).json({ error: "days must be a non-negative number" });
+  }
+
+  const rows = db.prepare("SELECT * FROM plants").all();
+  const plants = rows
+    .map((row) => addWateringStatus(formatPlant(row)))
+    .map((p) => {
+      const daysUntilDue =
+        p.lastWateredAt === null
+          ? 0
+          : p.wateringFrequencyDays - p.daysSinceWatered;
+      return { ...p, daysUntilDue };
+    })
+    .filter((p) => p.daysUntilDue <= days)
+    .sort((a, b) => a.daysUntilDue - b.daysUntilDue);
+
+  res.json({ days, count: plants.length, plants });
+});
+
 // READ - Get a single plant by ID
 app.get("/plants/:id", (req, res) => {
   const row = selectPlantById.get(req.params.id);
