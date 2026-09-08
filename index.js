@@ -8,11 +8,13 @@ const {
   updatePlantDetails,
   selectCareEvents,
   selectCareEventsByType,
+  selectCareEventById,
   countCareEventsByType,
   selectMostCaredFor,
   SORT_COLUMNS,
   listPlants,
   buildCareRecorder,
+  buildCareEventRemover,
 } = require("./queries");
 
 const app = express();
@@ -53,6 +55,7 @@ const CARE_KEYS = Object.keys(CARE_TYPES);
 // "last done" column it owns.
 for (const type of Object.values(CARE_TYPES)) {
   type.record = buildCareRecorder(type.key, type.lastColumn);
+  type.undo = buildCareEventRemover(type.key, type.lastColumn);
 }
 
 function formatPlant(row) {
@@ -372,6 +375,41 @@ app.get("/plants/:id/history", (req, res) => {
     type: req.query.type || "all",
     count: history.length,
     history,
+  });
+});
+
+// DELETE - Undo one logged care event
+app.delete("/plants/:id/history/:eventId", (req, res) => {
+  const row = selectPlantById.get(req.params.id);
+
+  if (!row) {
+    return res.status(404).json({ error: "Plant not found" });
+  }
+
+  const event = selectCareEventById.get(req.params.eventId);
+
+  // Scope the lookup to this plant so an id from another plant's history
+  // reads as missing rather than deleting someone else's event.
+  if (!event || event.plant_id !== req.params.id) {
+    return res.status(404).json({ error: "Care event not found" });
+  }
+
+  const type = CARE_TYPES[event.type];
+
+  if (!type) {
+    return res.status(409).json({
+      error: `Cannot undo an event of unknown type "${event.type}"`,
+    });
+  }
+
+  type.undo(event.id, event.plant_id);
+
+  const plant = addCareStatus(formatPlant(selectPlantById.get(req.params.id)));
+
+  res.json({
+    message: `Undid ${type.label} of ${plant.name} logged at ${event.occurred_at}`,
+    event: { id: event.id, type: event.type, occurredAt: event.occurred_at },
+    plant,
   });
 });
 

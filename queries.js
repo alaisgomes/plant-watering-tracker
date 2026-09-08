@@ -31,6 +31,10 @@ const selectCareEvents = db.prepare(
 const selectCareEventsByType = db.prepare(
   "SELECT id, type, occurred_at FROM care_events WHERE plant_id = ? AND type = ? ORDER BY occurred_at DESC"
 );
+const selectCareEventById = db.prepare(
+  "SELECT id, plant_id, type, occurred_at FROM care_events WHERE id = ?"
+);
+const deleteCareEventById = db.prepare("DELETE FROM care_events WHERE id = ?");
 const countCareEventsByType = db.prepare(
   "SELECT type, COUNT(*) AS n FROM care_events GROUP BY type"
 );
@@ -93,6 +97,26 @@ function buildCareRecorder(careKey, lastColumn) {
   });
 }
 
+// Build the "undo one logged event" transaction for one care type.
+//
+// The plant's "last done" column is a cache of the newest matching event, so
+// removing a row means recomputing it. MAX over no rows yields NULL, which
+// correctly returns a plant to never-cared-for.
+function buildCareEventRemover(careKey, lastColumn) {
+  const recomputeLast = db.prepare(`
+    UPDATE plants
+    SET ${lastColumn} = (
+      SELECT MAX(occurred_at) FROM care_events WHERE plant_id = ? AND type = ?
+    )
+    WHERE id = ?
+  `);
+
+  return db.transaction((eventId, plantId) => {
+    deleteCareEventById.run(eventId);
+    recomputeLast.run(plantId, careKey, plantId);
+  });
+}
+
 module.exports = {
   insertPlant,
   selectAllPlants,
@@ -101,9 +125,11 @@ module.exports = {
   updatePlantDetails,
   selectCareEvents,
   selectCareEventsByType,
+  selectCareEventById,
   countCareEventsByType,
   selectMostCaredFor,
   SORT_COLUMNS,
   listPlants,
   buildCareRecorder,
+  buildCareEventRemover,
 };
