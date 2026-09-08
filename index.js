@@ -1,3 +1,4 @@
+const path = require("path");
 const express = require("express");
 const { v4: uuidv4 } = require("uuid");
 const {
@@ -18,7 +19,9 @@ const {
 } = require("./queries");
 
 const app = express();
+const router = express.Router();
 const PORT = 3000;
+const CLIENT_DIST = path.join(__dirname, "client", "dist");
 
 app.use(express.json());
 
@@ -160,7 +163,7 @@ function parseCareType(value) {
 }
 
 // CREATE - Add a new plant
-app.post("/plants", (req, res) => {
+router.post("/plants", (req, res) => {
   const { name, species, wateringFrequencyDays, fertilizingFrequencyDays } = req.body;
 
   if (!name || wateringFrequencyDays === undefined) {
@@ -205,7 +208,7 @@ app.post("/plants", (req, res) => {
 });
 
 // READ - Get all plants (?species=, ?needsWatering=, ?needsFertilizing=, ?sortBy=, ?order=)
-app.get("/plants", (req, res) => {
+router.get("/plants", (req, res) => {
   const { species, needsWatering, needsFertilizing, sortBy, order } = req.query;
 
   if (sortBy && !SORT_COLUMNS[sortBy]) {
@@ -232,7 +235,7 @@ app.get("/plants", (req, res) => {
 });
 
 // READ - Care tasks due within the next N days (default 3), optionally ?type=
-app.get("/plants/upcoming", (req, res) => {
+router.get("/plants/upcoming", (req, res) => {
   const days = req.query.days !== undefined ? Number(req.query.days) : 3;
 
   if (!Number.isFinite(days) || days < 0) {
@@ -262,7 +265,7 @@ app.get("/plants/upcoming", (req, res) => {
 
 // Do one kind of care for every plant currently due for it
 for (const type of Object.values(CARE_TYPES)) {
-  app.post(`/plants/${type.route}-all`, (req, res) => {
+  router.post(`/plants/${type.route}-all`, (req, res) => {
     const due = allPlantsWithStatus().filter((p) => p.care[type.key].due);
     const now = new Date().toISOString();
 
@@ -280,7 +283,7 @@ for (const type of Object.values(CARE_TYPES)) {
 }
 
 // READ - Get a single plant by ID
-app.get("/plants/:id", (req, res) => {
+router.get("/plants/:id", (req, res) => {
   const row = selectPlantById.get(req.params.id);
 
   if (!row) {
@@ -291,7 +294,7 @@ app.get("/plants/:id", (req, res) => {
 });
 
 // UPDATE - Update a plant's details
-app.put("/plants/:id", (req, res) => {
+router.put("/plants/:id", (req, res) => {
   const row = selectPlantById.get(req.params.id);
 
   if (!row) {
@@ -331,7 +334,7 @@ app.put("/plants/:id", (req, res) => {
 
 // Water or fertilize a single plant
 for (const type of Object.values(CARE_TYPES)) {
-  app.post(`/plants/:id/${type.route}`, (req, res) => {
+  router.post(`/plants/:id/${type.route}`, (req, res) => {
     const row = selectPlantById.get(req.params.id);
 
     if (!row) {
@@ -347,7 +350,7 @@ for (const type of Object.values(CARE_TYPES)) {
 }
 
 // READ - Get a plant's care history (?type=water|fertilize|all)
-app.get("/plants/:id/history", (req, res) => {
+router.get("/plants/:id/history", (req, res) => {
   const row = selectPlantById.get(req.params.id);
 
   if (!row) {
@@ -379,7 +382,7 @@ app.get("/plants/:id/history", (req, res) => {
 });
 
 // DELETE - Undo one logged care event
-app.delete("/plants/:id/history/:eventId", (req, res) => {
+router.delete("/plants/:id/history/:eventId", (req, res) => {
   const row = selectPlantById.get(req.params.id);
 
   if (!row) {
@@ -414,7 +417,7 @@ app.delete("/plants/:id/history/:eventId", (req, res) => {
 });
 
 // DELETE - Remove a plant
-app.delete("/plants/:id", (req, res) => {
+router.delete("/plants/:id", (req, res) => {
   const row = selectPlantById.get(req.params.id);
 
   if (!row) {
@@ -427,7 +430,7 @@ app.delete("/plants/:id", (req, res) => {
 });
 
 // READ - Aggregate stats across all plants
-app.get("/stats", (req, res) => {
+router.get("/stats", (req, res) => {
   const plants = allPlantsWithStatus();
 
   const countsByType = countCareEventsByType.all();
@@ -473,7 +476,7 @@ function addDays(date, n) {
 const MAX_SCHEDULE_DAYS = 365;
 
 // READ - Upcoming care calendar (?days=, ?type=water|fertilize|all)
-app.get("/schedule", (req, res) => {
+router.get("/schedule", (req, res) => {
   const days = req.query.days === undefined ? 7 : Number(req.query.days);
 
   if (!Number.isInteger(days) || days < 1 || days > MAX_SCHEDULE_DAYS) {
@@ -534,6 +537,28 @@ app.get("/schedule", (req, res) => {
     beyondWindow,
     overdue,
     schedule,
+  });
+});
+
+// The API answers under /api so the root path is free for the UI. An
+// unmatched /api request must 404 as JSON rather than fall through to the
+// SPA fallback below and return HTML to a fetch() call.
+app.use("/api", router);
+app.use("/api", (req, res) => {
+  res.status(404).json({ error: `Unknown endpoint: ${req.method} ${req.originalUrl}` });
+});
+
+// The built React client. Express 5 rejects a bare "*" path. The braces
+// make the splat optional, which is what lets it match "/" as well as any
+// deeper client-side route; a plain "/*splat" 404s on the root.
+app.use(express.static(CLIENT_DIST));
+app.get("/{*splat}", (req, res) => {
+  res.sendFile(path.join(CLIENT_DIST, "index.html"), (err) => {
+    if (err) {
+      res.status(503).json({
+        error: "UI not built. Run `npm run build`, or `npm run dev` for the dev server.",
+      });
+    }
   });
 });
 
