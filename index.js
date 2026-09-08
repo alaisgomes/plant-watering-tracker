@@ -1,6 +1,19 @@
 const express = require("express");
 const { v4: uuidv4 } = require("uuid");
-const db = require("./db");
+const {
+  insertPlant,
+  selectAllPlants,
+  selectPlantById,
+  deletePlantById,
+  updatePlantDetails,
+  selectCareEvents,
+  selectCareEventsByType,
+  countCareEventsByType,
+  selectMostCaredFor,
+  SORT_COLUMNS,
+  listPlants,
+  buildCareRecorder,
+} = require("./queries");
 
 const app = express();
 const PORT = 3000;
@@ -36,40 +49,10 @@ const CARE_TYPES = {
 
 const CARE_KEYS = Object.keys(CARE_TYPES);
 
-// Prepared statements
-const insertPlant = db.prepare(`
-  INSERT INTO plants (
-    id, name, species, watering_frequency_days, fertilizing_frequency_days,
-    last_watered_at, last_fertilized_at, created_at
-  )
-  VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-`);
-const selectAllPlants = db.prepare("SELECT * FROM plants");
-const selectPlantById = db.prepare("SELECT * FROM plants WHERE id = ?");
-const deletePlantById = db.prepare("DELETE FROM plants WHERE id = ?");
-const insertCareEvent = db.prepare(
-  "INSERT INTO care_events (id, plant_id, type, occurred_at) VALUES (?, ?, ?, ?)"
-);
-const selectCareEvents = db.prepare(
-  "SELECT id, type, occurred_at FROM care_events WHERE plant_id = ? ORDER BY occurred_at DESC"
-);
-const selectCareEventsByType = db.prepare(
-  "SELECT id, type, occurred_at FROM care_events WHERE plant_id = ? AND type = ? ORDER BY occurred_at DESC"
-);
-
-// One "touch the plant, log the event" statement pair per care type. The
-// column name cannot be a bound parameter, so build these up front.
+// Each care type records through its own transaction, built over the
+// "last done" column it owns.
 for (const type of Object.values(CARE_TYPES)) {
-  const touchPlant = db.prepare(
-    `UPDATE plants SET ${type.lastColumn} = ? WHERE id = ?`
-  );
-
-  type.record = db.transaction((plantIds, occurredAt) => {
-    for (const id of plantIds) {
-      touchPlant.run(occurredAt, id);
-      insertCareEvent.run(uuidv4(), id, type.key, occurredAt);
-    }
-  });
+  type.record = buildCareRecorder(type.key, type.lastColumn);
 }
 
 function formatPlant(row) {
@@ -218,40 +201,19 @@ app.post("/plants", (req, res) => {
   res.status(201).json(plant);
 });
 
-const SORT_COLUMNS = {
-  name: "name",
-  createdAt: "created_at",
-  lastWateredAt: "last_watered_at",
-  lastFertilizedAt: "last_fertilized_at",
-  wateringFrequencyDays: "watering_frequency_days",
-  fertilizingFrequencyDays: "fertilizing_frequency_days",
-};
-
 // READ - Get all plants (?species=, ?needsWatering=, ?needsFertilizing=, ?sortBy=, ?order=)
 app.get("/plants", (req, res) => {
   const { species, needsWatering, needsFertilizing, sortBy, order } = req.query;
 
-  let sql = "SELECT * FROM plants";
-  const params = [];
-
-  if (species) {
-    sql += " WHERE species LIKE ?";
-    params.push(`%${species}%`);
+  if (sortBy && !SORT_COLUMNS[sortBy]) {
+    return res.status(400).json({
+      error: `Invalid sortBy. Allowed: ${Object.keys(SORT_COLUMNS).join(", ")}`,
+    });
   }
 
-  if (sortBy) {
-    const column = SORT_COLUMNS[sortBy];
-    if (!column) {
-      return res.status(400).json({
-        error: `Invalid sortBy. Allowed: ${Object.keys(SORT_COLUMNS).join(", ")}`,
-      });
-    }
-    const direction = order && order.toLowerCase() === "desc" ? "DESC" : "ASC";
-    sql += ` ORDER BY ${column} ${direction}`;
-  }
-
-  const rows = db.prepare(sql).all(...params);
-  let plants = rows.map((row) => addCareStatus(formatPlant(row)));
+  let plants = listPlants({ species, sortBy, order }).map((row) =>
+    addCareStatus(formatPlant(row))
+  );
 
   if (needsWatering !== undefined) {
     const want = needsWatering === "true";
@@ -353,11 +315,7 @@ app.put("/plants/:id", (req, res) => {
     updatedFertilizing = parsed.value;
   }
 
-  db.prepare(`
-    UPDATE plants
-    SET name = ?, species = ?, watering_frequency_days = ?, fertilizing_frequency_days = ?
-    WHERE id = ?
-  `).run(
+  updatePlantDetails.run(
     name || row.name,
     species || row.species,
     updatedWatering,
@@ -434,23 +392,11 @@ app.delete("/plants/:id", (req, res) => {
 app.get("/stats", (req, res) => {
   const plants = allPlantsWithStatus();
 
-  const countsByType = db
-    .prepare("SELECT type, COUNT(*) AS n FROM care_events GROUP BY type")
-    .all();
-
-  const topByType = db.prepare(`
-    SELECT p.id, p.name, COUNT(c.id) AS care_count
-    FROM plants p
-    JOIN care_events c ON c.plant_id = p.id
-    WHERE c.type = ?
-    GROUP BY p.id
-    ORDER BY care_count DESC, p.name ASC
-    LIMIT 1
-  `);
+  const countsByType = countCareEventsByType.all();
 
   const care = {};
   for (const key of CARE_KEYS) {
-    const top = topByType.get(key);
+    const top = selectMostCaredFor.get(key);
     care[key] = {
       tracking: plants.filter((p) => p.care[key].tracked).length,
       due: plants.filter((p) => p.care[key].due).length,
@@ -472,6 +418,84 @@ app.get("/stats", (req, res) => {
         }
       : null,
     care,
+  });
+});
+
+// Calendar helpers. Due dates are whole days, so compare and format in UTC.
+function toIsoDate(date) {
+  return date.toISOString().slice(0, 10);
+}
+
+function addDays(date, n) {
+  const copy = new Date(date);
+  copy.setUTCDate(copy.getUTCDate() + n);
+  return copy;
+}
+
+const MAX_SCHEDULE_DAYS = 365;
+
+// READ - Upcoming care calendar (?days=, ?type=water|fertilize|all)
+app.get("/schedule", (req, res) => {
+  const days = req.query.days === undefined ? 7 : Number(req.query.days);
+
+  if (!Number.isInteger(days) || days < 1 || days > MAX_SCHEDULE_DAYS) {
+    return res
+      .status(400)
+      .json({ error: `days must be a whole number between 1 and ${MAX_SCHEDULE_DAYS}` });
+  }
+
+  const type = parseCareType(req.query.type);
+  if (type.error) {
+    return res.status(400).json({ error: type.error });
+  }
+
+  const today = new Date();
+  const overdue = [];
+  const byDate = new Map();
+  let beyondWindow = 0;
+
+  for (let i = 0; i < days; i++) {
+    byDate.set(toIsoDate(addDays(today, i)), []);
+  }
+
+  for (const plant of allPlantsWithStatus()) {
+    for (const key of type.keys) {
+      const status = plant.care[key];
+
+      if (!status.tracked) {
+        continue;
+      }
+
+      const task = { plantId: plant.id, name: plant.name, species: plant.species, type: key };
+      const dueOn = toIsoDate(addDays(today, status.daysUntilDue));
+
+      if (status.daysUntilDue < 0) {
+        overdue.push({ ...task, dueOn, daysOverdue: -status.daysUntilDue });
+      } else if (byDate.has(dueOn)) {
+        byDate.get(dueOn).push(task);
+      } else {
+        beyondWindow++;
+      }
+    }
+  }
+
+  overdue.sort((a, b) => b.daysOverdue - a.daysOverdue || a.name.localeCompare(b.name));
+
+  const schedule = [...byDate].map(([date, tasks]) => ({
+    date,
+    tasks: tasks.sort((a, b) => a.name.localeCompare(b.name) || a.type.localeCompare(b.type)),
+  }));
+
+  res.json({
+    days,
+    type: req.query.type || "all",
+    from: schedule[0].date,
+    to: schedule[schedule.length - 1].date,
+    overdueCount: overdue.length,
+    upcomingCount: schedule.reduce((n, day) => n + day.tasks.length, 0),
+    beyondWindow,
+    overdue,
+    schedule,
   });
 });
 
